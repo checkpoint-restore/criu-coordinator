@@ -70,8 +70,8 @@ lint-fix:  ## Automatically fix lint issues
 test:  ## Run tests sequentially to avoid mixing the outputs of the tests
 	$(CARGO) test --locked -- --test-threads=1
 
-test-e2e: ## Run e2e tests and require root privileges.
-	$(CARGO) test --locked -- --test --test-threads=1 --ignored
+test-e2e: ## Run the end-to-end test binaries with sudo.
+	$(CARGO) test --locked --config 'target."cfg(unix)".runner = "sudo"' --test 'e2e_*' -- --test-threads=1 --ignored
 
 .PHONY: completions
 completions: $(NAME)  ## Generate shell completions
