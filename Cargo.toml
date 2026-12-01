@@ -17,14 +17,13 @@ libc = "0.2"
 nix = { version = "0.31.3", features = ["event", "feature", "ioctl", "socket", "zerocopy"] }
 slab = "0.4.8"
 lazy_static = "1.4.0"
-serde = "1.0.159"
+serde = { version = "1.0.159", features = ["derive"] }
+serde_json = "1"
 bytes = "1.4.0"
 prost = "0.14.3"
 log-panics = { version = "2.1.0", features = ["with-backtrace"] }
 config = "0.15.19"
+tempfile = "3.26.0"
 
 [build-dependencies]
 prost-build = "0.14.3"
-
-[dev-dependencies]
-tempfile = "3.26.0"
