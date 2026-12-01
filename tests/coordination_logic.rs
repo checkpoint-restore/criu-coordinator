@@ -24,8 +24,9 @@ struct Scenario {
     stages: Vec<Vec<Step>>,
 }
 
-fn spawn_client(step: Step, port: u16) -> Child {
-    Command::new("target/debug/criu-coordinator")
+fn client_command(step: Step, port: u16) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_criu-coordinator"));
+    command.env_remove(ENV_ATTEMPT_ID)
         .args([
             "client",
             "--id", step.id,
@@ -35,9 +36,8 @@ fn spawn_client(step: Step, port: u16) -> Child {
             "--port", &port.to_string(),
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn client")
+        .stderr(Stdio::piped());
+    command
 }
 
 fn assert_step(child: Child, step: Step, scenario: &str) {
@@ -80,7 +80,7 @@ fn run_test(s: Scenario) {
                 let scenario_name = s.name;
                 handles.push(scope.spawn(move || {
                     barrier.wait(); // Synchronize start of all clients for this action
-                    let child = spawn_client(*step, port);
+                    let child = client_command(*step, port).spawn().expect("spawn client");
                     assert_step(child, *step, scenario_name);
                 }));
             }
@@ -267,4 +267,29 @@ fn dump_and_restore_client_server_with_network_hooks() {
             ],
         ],
     });
+}
+
+#[test]
+fn one_follower_cannot_release_two_groups() {
+    let port = pick_port();
+    let mut server = spawn_server(port);
+    assert!(server_ready(&format!("127.0.0.1:{port}"), 20));
+
+    let leader = Step { id: "leader", deps: "follower", action: ACTION_PRE_DUMP, expect: MESSAGE_ACK };
+    let follower = Step { id: "follower", deps: "leader", ..leader };
+    let start = |step, attempt| client_command(step, port)
+        .env(ENV_ATTEMPT_ID, attempt).spawn().unwrap();
+
+    let a = start(leader, "A");
+    let b = start(leader, "B");
+    let peer = start(follower, "B");
+    let results = [a, b, peer].map(|client| client.wait_with_output().unwrap());
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    for (result, expected) in results.iter().zip([MESSAGE_TIMEOUT, MESSAGE_ACK, MESSAGE_ACK]) {
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert_eq!(result.status.success(), expected == MESSAGE_ACK, "{log}");
+        assert!(log.contains(expected), "expected {}: {}", expected, log);
+    }
 }

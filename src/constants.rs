@@ -28,6 +28,10 @@ pub const ACTION_POST_STREAM: &str = "post-stream";
 pub const ACTION_POST_RESUME: &str = "post-resume";
 pub const ACTION_ADD_DEPENDENCIES: &str = "add-dependencies";
 
+/// Selects the checkpoint or restore attempt for this client invocation.
+pub const ENV_ATTEMPT_ID: &str = "CRIU_COORDINATOR_ATTEMPT_ID";
+pub const ATTEMPT_PROTOCOL_VERSION: u32 = 1;
+
 /// ENV_ACTION specifies the CRIU hook that is currently being used.
 pub const ENV_ACTION: &str = "CRTOOLS_SCRIPT_ACTION";
 /// ENV_IMAGE_DIR specifies path as used a base directory for CRIU images.
