@@ -596,10 +596,7 @@ impl Server {
         match response {
             Ok(response_str) => {
                 info!("[{}] [==] Client responded with: {}", msg.id, response_str);
-                if response_str != MESSAGE_SYN {
-                    return false;
-                }
-                true
+                response_str == MESSAGE_SYN
             }
             Err(e) => {
                 error!("[{}] [!!] Failed to receive response: {}", msg.id, e);
