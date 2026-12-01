@@ -21,7 +21,7 @@
 use std::{
     fs::{self, File},
     io::{IoSlice, Result},
-    os::unix::io::{RawFd, FromRawFd, AsRawFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, RawFd},
 };
 use nix::{
     fcntl::{fcntl, FcntlArg},
@@ -45,7 +45,7 @@ pub trait UnixPipe: Sized {
     fn set_capacity(&mut self, capacity: i32) -> nix::Result<()>;
     #[allow(dead_code)]
     fn increase_capacity(pipes: &mut [Self], max_capacity: i32) -> Result<i32>;
-    fn splice_all(&mut self, dst: i32, len: usize) -> Result<()>;
+    fn splice_all(&mut self, dst: &File, len: usize) -> Result<()>;
     #[allow(dead_code)]
     fn vmsplice_all(&mut self, data: &[u8]) -> Result<()>;
     fn drain_img_file(&mut self, output_file: &File) -> Result<(bool, i32)>;
@@ -65,7 +65,7 @@ impl UnixPipe for UnixFile {
     }
 
     fn set_capacity(&mut self, capacity: i32) -> nix::Result<()> {
-        fcntl(self.as_raw_fd(), FcntlArg::F_SETPIPE_SZ(capacity)).map(|_| ())
+        fcntl(self.as_fd(), FcntlArg::F_SETPIPE_SZ(capacity)).map(|_| ())
     }
 
     fn increase_capacity(pipes: &mut [Self], max_capacity: i32) -> Result<i32> {
@@ -85,11 +85,11 @@ impl UnixPipe for UnixFile {
         }
     }
 
-    fn splice_all(&mut self, dst_fd: i32, len: usize) -> Result<()> {
+    fn splice_all(&mut self, dst: &File, len: usize) -> Result<()> {
         let mut to_write = len;
 
         while to_write > 0 {
-            let written = splice(self.as_raw_fd(), None, dst_fd, None,
+            let written = splice(self.as_fd(), None, dst, None,
                                  to_write, SpliceFFlags::SPLICE_F_MORE)?;
             to_write -= written;
         }
@@ -103,7 +103,7 @@ impl UnixPipe for UnixFile {
 
         while to_write > 0 {
             let in_iov = IoSlice::new(&data[offset..]);
-            let written = vmsplice(self.as_raw_fd(), &[in_iov], SpliceFFlags::SPLICE_F_GIFT)?;
+            let written = vmsplice(self.as_fd(), &[in_iov], SpliceFFlags::SPLICE_F_GIFT)?;
             assert!(written > 0, "vmsplice() returned 0");
 
             to_write -= written;
@@ -114,16 +114,11 @@ impl UnixPipe for UnixFile {
     }
 
     fn drain_img_file(&mut self, output_file: &File) -> Result<(bool, i32)> {
-        let output_fd = output_file.as_raw_fd();
-        if output_fd < 0 {
-            return Ok((true, -1))
-        }
-
         let readable_len = self.fionread()?;
         let is_eof = readable_len == 0;
 
         if readable_len > 0 {
-            self.splice_all(output_fd, readable_len as usize)?;
+            self.splice_all(output_file, readable_len as usize)?;
         }
 
         Ok((!is_eof, readable_len))
