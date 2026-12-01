@@ -47,14 +47,35 @@ pub struct Server {
     pub port: u16,
     pub wait_timeout: u16,
     pub images_directory: String,
-    pub clients: Arc<Mutex<HashMap<String, ClientStatus>>>,
-    pub container_dependencies: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    clients: Arc<Mutex<HashMap<MemberId, ClientStatus>>>,
+    container_dependencies: Arc<Mutex<HashMap<MemberId, Vec<String>>>>,
     pub notifier: Arc<Condvar>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct MemberId {
+    attempt: Option<String>,
+    name: String,
+}
+
+impl MemberId {
+    fn peer(&self, name: &str) -> Self {
+        Self { attempt: self.attempt.clone(), name: name.to_owned() }
+    }
+}
+
+impl std::fmt::Display for MemberId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(attempt) = &self.attempt {
+            write!(f, "{attempt}/")?;
+        }
+        f.write_str(&self.name)
+    }
 }
 
 /// Client message representing client ID, action, and dependencies.
 struct ClientMessage {
-    id: String,
+    id: MemberId,
     action: String,
     dependencies: Vec<String>,
     dependency_map: HashMap<String, Vec<String>>,
@@ -133,7 +154,7 @@ impl Server {
         );
 
         match client_msg.action.as_str() {
-            ACTION_ADD_DEPENDENCIES if client_msg.id == "kubescr" => {
+            ACTION_ADD_DEPENDENCIES if client_msg.id.name == "kubescr" => {
                 self.handle_add_kubesrc_dependencies(&client_msg, &tcp_stream);
             }
             ACTION_POST_DUMP => {
@@ -167,6 +188,12 @@ impl Server {
                         response_message = MESSAGE_TIMEOUT;
                     }
                 }
+                if response_message == MESSAGE_TIMEOUT && client_msg.id.attempt.is_some()
+                    && matches!(client_msg.action.as_str(), ACTION_PRE_DUMP | ACTION_PRE_STREAM | ACTION_PRE_RESTORE)
+                {
+                    self.clients.lock().unwrap().remove(&client_msg.id);
+                    self.notifier.notify_all();
+                }
                 self.send_response(&client_msg.id, response_message, &tcp_stream);
                 if client_msg.action == ACTION_PRE_STREAM && response_message == MESSAGE_ACK {
                     if let Err(err) = self.handle_pre_stream(&client_msg, &mut tcp_stream.lock().unwrap()) {
@@ -195,36 +222,59 @@ impl Server {
             dependencies: Option<Dependencies>,
         }
 
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Incoming {
+            Attempt { version: u32, attempt_id: String, request: Request },
+            Legacy(Request),
+        }
+
         // Requests are JSON objects without a delimiter. The client waits for
         // our reply before writing anything else to this connection.
         let reader = BufReader::new(stream.take(MAX_REQUEST_SIZE));
-        let request = match Request::deserialize(&mut serde_json::Deserializer::from_reader(reader)) {
-            Ok(request) => request,
+        let (attempt, request) = match Incoming::deserialize(&mut serde_json::Deserializer::from_reader(reader)) {
+            Ok(Incoming::Legacy(request)) => (None, request),
+            Ok(Incoming::Attempt { version, attempt_id, request }) => {
+                if version != ATTEMPT_PROTOCOL_VERSION {
+                    error!("Unsupported coordinator protocol version {version}");
+                    return None;
+                }
+                // Streamed images are stored by attempt and member.
+                for component in [&attempt_id, &request.id] {
+                    let path = Path::new(component);
+                    if path.file_name() != Some(path.as_os_str()) {
+                        error!("Attempt and member names must be single path components");
+                        return None;
+                    }
+                }
+                (Some(attempt_id), request)
+            }
             Err(err) => {
                 error!("Failed to read coordination request: {err}");
                 return None;
             }
         };
 
-        let register = request.id == "kubescr" && request.action == ACTION_ADD_DEPENDENCIES;
+        let id = MemberId { attempt, name: request.id };
+        let register = id.name == "kubescr" && request.action == ACTION_ADD_DEPENDENCIES;
         let requested = request.dependencies.unwrap_or_else(|| Dependencies::Peers(String::new()));
         let (dependencies, dependency_map) = match requested {
             Dependencies::Containers(map) if register => (Vec::new(), map),
             Dependencies::Peers(ids) if !register => {
                 let peers = if ids.is_empty() {
-                    self.container_dependencies.lock().unwrap().get(&request.id).cloned().unwrap_or_default()
+                    self.container_dependencies.lock().unwrap().get(&id).cloned().unwrap_or_default()
                 } else {
                     ids.split(':').map(str::to_owned).collect()
                 };
                 (peers, HashMap::new())
             }
             _ => {
-                error!("[{}] Invalid dependencies for {}", request.id, request.action);
+                error!("[{}] Invalid dependencies for {}", id, request.action);
                 return None;
             }
         };
 
-        Some(ClientMessage { id: request.id, action: request.action, dependencies, dependency_map })
+        Some(ClientMessage { id, action: request.action, dependencies, dependency_map })
     }
 
     /// Wait for all dependencies to reach a certain state.
@@ -242,13 +292,14 @@ impl Server {
             }
             info!("[{}] [==] Checking {} status of dependency: {}", msg.id, state_name, dependency);
 
+            let key = msg.id.peer(dependency);
             let clients_lock = self.clients.lock().unwrap();
 
             let result = self.notifier.wait_timeout_while(
                 clients_lock,
                 timeout_duration.saturating_sub(start_time.elapsed()),
                 |clients| {
-                    !clients.get(dependency).is_some_and(&check_state)
+                    !clients.get(&key).is_some_and(&check_state)
                 }
             );
 
@@ -258,7 +309,7 @@ impl Server {
                         error!("[{}] [!!] Timeout waiting for dependency {} to be {}", msg.id, dependency, state_name);
                         return false;
                     }
-                    if clients_lock.get(dependency).is_some_and(&check_state) {
+                    if clients_lock.get(&key).is_some_and(&check_state) {
                         info!("[{}] [==] Dependency {} is {}", msg.id, dependency, state_name);
                     }
                 }
@@ -286,13 +337,14 @@ impl Server {
                 msg.id, dependency
             );
 
+            let key = msg.id.peer(dependency);
             let clients_lock = self.clients.lock().unwrap();
 
             let result = self.notifier.wait_timeout_while(
                 clients_lock,
                 timeout_duration.saturating_sub(start_time.elapsed()),
                 |clients| {
-                    !clients.get(dependency).is_some_and(|status| status.is_connected())
+                    !clients.get(&key).is_some_and(|status| status.is_connected())
                 }
             );
 
@@ -305,7 +357,7 @@ impl Server {
                         );
                         return false;
                     }
-                    if let Some(status) = clients_lock.get(dependency) {
+                    if let Some(status) = clients_lock.get(&key) {
                         if status.is_connected() {
                             info!("[{}] [==] Dependency {} connected", msg.id, dependency);
                         }
@@ -350,7 +402,7 @@ impl Server {
             }
             println!();
 
-            container_dependencies_lock.insert(key.to_string(), dependencies_vector);
+            container_dependencies_lock.insert(msg.id.peer(key), dependencies_vector);
         }
 
         // Respond with ACK
@@ -440,13 +492,14 @@ impl Server {
                     msg.id, dependency
                 );
 
+                let key = msg.id.peer(dependency);
                 let clients_lock = self.clients.lock().unwrap();
 
                 let result = self.notifier.wait_timeout_while(
                     clients_lock,
                     timeout_duration.saturating_sub(start_time.elapsed()),
                     |clients| {
-                        if let Some(dep_status) = clients.get(dependency) {
+                        if let Some(dep_status) = clients.get(&key) {
                             !dep_status.has_local_checkpoint()
                         } else {
                             // In post-dump phase, dependency not found might have already completed and been removed
@@ -485,7 +538,6 @@ impl Server {
 
         // Respond with ACK to indicate that all local checkpoints have been successful.
         self.send_response(&msg.id, response_message, tcp_stream);
-        self.close_client_connection(msg, tcp_stream.clone());
     }
 
     fn handle_pre_stream(&self, msg: &ClientMessage, stream: &mut TcpStream) -> io::Result<()> {
@@ -500,8 +552,11 @@ impl Server {
             client.set_stream_ready();
         }
         self.notifier.notify_all();
-        let directory = Path::new(&self.images_directory);
-        create_dir_all(directory)?;
+        let mut directory = Path::new(&self.images_directory).to_path_buf();
+        if let Some(attempt) = &msg.id.attempt {
+            directory = directory.join("attempts").join(attempt).join(&msg.id.name);
+        }
+        create_dir_all(&directory)?;
         stream.write_all(MESSAGE_ACK.as_bytes())?;
 
         // The sender puts the binary payload immediately after the JSON object.
@@ -522,7 +577,7 @@ impl Server {
                 .or_else(|| header.img_size.as_str()?.trim().parse().ok())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image size"))?;
             info!("[{}] Receiving {} ({} bytes)", msg.id, header.img_name, size);
-            let mut output = NamedTempFile::new_in(directory)?;
+            let mut output = NamedTempFile::new_in(&directory)?;
             let received = io::copy(&mut (&mut reader).take(size), &mut output)?;
             if received != size {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
@@ -537,6 +592,12 @@ impl Server {
         let mut clients_lock = self.clients.lock().unwrap();
         let action = client_msg.action.as_str();
 
+        if client_msg.id.attempt.is_some()
+            && matches!(action, ACTION_PRE_DUMP | ACTION_PRE_STREAM | ACTION_PRE_RESTORE)
+            && clients_lock.contains_key(&client_msg.id)
+        {
+            return MESSAGE_ALREADY_CONNECTED;
+        }
         match action {
             ACTION_PRE_DUMP | ACTION_PRE_STREAM => {
                 info!(
@@ -577,7 +638,7 @@ impl Server {
 
     fn send_response(
         &self,
-        client_id: &str,
+        client_id: &MemberId,
         response_message: &str,
         tcp_stream: &Arc<Mutex<TcpStream>>,
     ) {
@@ -630,6 +691,9 @@ impl Server {
             );
         }
         drop(clients);
+        if is_complete && msg.id.attempt.is_some() {
+            self.container_dependencies.lock().unwrap().remove(&msg.id);
+        }
         self.notifier.notify_all();
     }
 }
@@ -682,12 +746,70 @@ mod tests {
         let first = &br#"{"id":"worker","action":"pre-"#[..];
         let rest = &br#"dump","dependencies":""}"#[..];
         let request = server.read_message(first.chain(rest)).unwrap();
-        assert_eq!(request.id, "worker");
+        assert_eq!(request.id.name, "worker");
         assert_eq!(request.action, ACTION_PRE_DUMP);
         assert_eq!(request.dependencies, ["peer"]);
         assert!(server.read_message(first).is_none());
         let implicit = server.read_message(&br#"{"id":"worker","action":"pre-dump"}"#[..]).unwrap();
         assert_eq!(implicit.dependencies, request.dependencies);
+    }
+
+    #[test]
+    fn attempts_keep_images_with_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = Server::new("127.0.0.1", 0, 1);
+        server.images_directory = dir.path().to_str().unwrap().to_owned();
+        for (attempt, member, data) in [("A", "leader", b'A'), ("B", "leader", b'B'), ("A", "peer", b'C')] {
+            let request = serde_json::json!({
+                "version": ATTEMPT_PROTOCOL_VERSION, "attempt_id": attempt,
+                "request": {"id": member, "action": ACTION_PRE_STREAM}
+            });
+            let (mut stream, handler) = connect(&server, request.to_string().as_bytes());
+            stream.write_all(MESSAGE_SYN.as_bytes()).unwrap();
+            assert_reply(&mut stream, MESSAGE_ACK);
+            stream.write_all(br#"{"img_name":"pages.img","img_size":1}"#).unwrap();
+            stream.write_all(&[data]).unwrap();
+            assert_reply(&mut stream, MESSAGE_IMG_ACK);
+            stream.write_all(MESSAGE_SYN.as_bytes()).unwrap();
+            handler.join().unwrap();
+        }
+        for (path, expected) in [("A/leader", b'A'), ("B/leader", b'B'), ("A/peer", b'C')] {
+            assert_eq!(fs::read(dir.path().join("attempts").join(path).join("pages.img")).unwrap(), [expected]);
+        }
+    }
+
+    #[test]
+    fn dependency_registration_is_scoped_to_the_attempt() {
+        let server = Server::new("127.0.0.1", 0, 1);
+        let group = |attempt: &str, request: serde_json::Value| serde_json::json!({
+            "version": ATTEMPT_PROTOCOL_VERSION, "attempt_id": attempt, "request": request
+        }).to_string();
+        let register = serde_json::json!({
+            "id": "kubescr", "action": ACTION_ADD_DEPENDENCIES, "dependencies": {"leader": ["peer"]}
+        });
+        let (_, handler) = connect(&server, group("A", register).as_bytes());
+        handler.join().unwrap();
+        let hook = serde_json::json!({"id": "leader", "action": ACTION_PRE_DUMP});
+        let a = server.read_message(group("A", hook.clone()).as_bytes()).unwrap();
+        assert_eq!(a.dependencies, ["peer"]);
+        let b = server.read_message(group("B", hook.clone()).as_bytes()).unwrap();
+        assert!(b.dependencies.is_empty());
+        let legacy = server.read_message(hook.to_string().as_bytes()).unwrap();
+        assert!(legacy.dependencies.is_empty());
+        assert!(server.read_message(group("", hook.clone()).as_bytes()).is_none());
+
+        let start = serde_json::json!({"id": "peer", "action": ACTION_PRE_DUMP});
+        let (_, handler) = connect(&server, group("A", start).as_bytes());
+        handler.join().unwrap();
+        let (_, handler) = connect(&server, group("A", hook.clone()).as_bytes());
+        handler.join().unwrap();
+        let peer_done = serde_json::json!({"id": "peer", "action": ACTION_POST_DUMP});
+        let (_, handler) = connect(&server, group("A", peer_done).as_bytes());
+        handler.join().unwrap();
+        let done = serde_json::json!({"id": "leader", "action": ACTION_POST_DUMP});
+        let (_, handler) = connect(&server, group("A", done).as_bytes());
+        handler.join().unwrap();
+        assert!(server.read_message(group("A", hook).as_bytes()).unwrap().dependencies.is_empty());
     }
 
     #[test]

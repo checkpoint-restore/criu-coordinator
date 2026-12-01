@@ -319,7 +319,15 @@ fn request_ack(server_address: &str, request: &str) -> io::Result<TcpStream> {
 pub fn run_client(address: &str, port: u16, id: &str, deps: &str, action: &str, images_dir: &Path, enable_streaming: bool) -> io::Result<()> {
     let timeout = control_timeout()?;
     let server_address = format!("{address}:{port}");
-    let request = object!{ id: id, action: action, dependencies: deps }.dump();
+    let request = object!{ id: id, action: action, dependencies: deps };
+    let request = match env::var(ENV_ATTEMPT_ID) {
+        Ok(attempt) if attempt.is_empty() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty coordinator attempt ID"));
+        }
+        Ok(attempt) => object!{ version: ATTEMPT_PROTOCOL_VERSION, attempt_id: attempt, request: request },
+        Err(env::VarError::NotPresent) => request,
+        Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidInput, err)),
+    }.dump();
     info!("Connecting to {server_address} using action {action}");
 
     // Bound name resolution, connect, write and the entire reply together. On
