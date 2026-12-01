@@ -34,7 +34,7 @@ ifeq ($(BUILD),release)
 	BUILD_FLAGS+=--release
 endif
 
-DEPS = $(wildcard src/*.rs src/**/*.rs) Cargo.toml
+DEPS = $(wildcard src/*.rs src/**/*.rs) Cargo.toml Cargo.lock
 
 CARGO=$(HOME)/.cargo/bin/cargo
 ifeq (,$(wildcard $(CARGO)))
@@ -42,7 +42,7 @@ ifeq (,$(wildcard $(CARGO)))
 endif
 
 target/$(BUILD)/$(NAME): $(DEPS)
-	$(CARGO) build $(BUILD_FLAGS)
+	$(CARGO) build --locked $(BUILD_FLAGS)
 
 $(NAME): target/$(BUILD)/$(NAME)
 	cp -a $< $@
@@ -60,18 +60,18 @@ uninstall: uninstall.completions  ## Uninstall binary and completions
 
 .PHONY: lint
 lint:  ## Run clippy lint checks
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --locked --all-targets --all-features -- -D warnings
 
 .PHONY: lint-fix
 lint-fix:  ## Automatically fix lint issues
-	$(CARGO) clippy --fix --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --locked --fix --all-targets --all-features -- -D warnings
 
 .PHONY: test
 test:  ## Run tests sequentially to avoid mixing the outputs of the tests
-	$(CARGO) test -- --test-threads=1
+	$(CARGO) test --locked -- --test-threads=1
 
 test-e2e: ## Run e2e tests and require root privileges.
-	$(CARGO) test -- --test --test-threads=1 --ignored
+	$(CARGO) test --locked -- --test --test-threads=1 --ignored
 
 .PHONY: completions
 completions: $(NAME)  ## Generate shell completions
