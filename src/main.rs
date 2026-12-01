@@ -41,6 +41,13 @@ use crate::client::{load_config_file, is_dump_action, is_restore_action};
 
 
 fn main() {
+    if let Err(err) = run() {
+        log::error!("Coordination failed: {err}");
+        exit(1);
+    }
+}
+
+fn run() -> io::Result<()> {
     if let Ok(action) = env::var(ENV_ACTION) {
         if !is_dump_action(&action) && !is_restore_action(&action) {
             exit(0)
@@ -74,7 +81,7 @@ fn main() {
 
         init_logger(Some(&images_dir), client_config.get_log_file().to_string());
 
-        run_client(
+        return run_client(
             client_config.get_address(),
             client_config.get_port().parse().unwrap(),
             client_config.get_id(),
@@ -83,7 +90,6 @@ fn main() {
             &images_dir,
             enable_streaming
         );
-        exit(0);
     }
 
     let opts = Opts::parse();
@@ -97,11 +103,12 @@ fn main() {
 
         Mode::Client { address, port, id, deps, action, images_dir, stream, log_file} => {
             init_logger(Some(&PathBuf::from(&images_dir)), log_file);
-            run_client(&address, port, &id, &deps, &action, &PathBuf::from(images_dir), stream);
+            run_client(&address, port, &id, &deps, &action, &PathBuf::from(images_dir), stream)?;
         },
         Mode::Server { address, port , wait_timeout, log_file} => {
             init_logger(None, log_file);
             run_server(&address, port, wait_timeout);
         }
     };
+    Ok(())
 }
