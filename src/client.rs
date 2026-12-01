@@ -17,11 +17,11 @@
  *
  */
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, Shutdown};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
-use std::process::exit;
-use std::{fs, str};
+use std::{num::NonZeroU32, sync::mpsc, thread, time::Duration};
+use std::fs;
 use json::object;
 use log::*;
 
@@ -32,7 +32,8 @@ use std::{collections::HashMap, env, path::PathBuf};
 
 use config::Config;
 
-const BUFFER_SIZE: usize = 32768 * 4;
+const ENV_TIMEOUT: &str = "CRIU_COORDINATOR_TIMEOUT";
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 
 pub struct ClientConfig {
@@ -180,18 +181,11 @@ where
             }
         };
 
-        // Write the local config for each container during dump
+        let config = ClientConfig::new(log_file, address, port, id, dependencies);
         if action == ACTION_PRE_DUMP || action == ACTION_PRE_STREAM {
-            write_checkpoint_config(images_dir, &id, &dependencies);
+            write_checkpoint_config(images_dir, &config);
         }
-
-        Some(ClientConfig::new(
-            log_file,
-            address,
-            port,
-            id,
-            dependencies,
-        ))
+        Some(config)
     } else {
         None
     }
@@ -264,9 +258,15 @@ fn find_container_id_from_pid(pid: u32) -> Result<String, String> {
 }
 
 /// Write per-checkpoint configuration file into the checkpoint images directory.
-fn write_checkpoint_config(img_dir: &Path, id: &str, dependencies: &str) {
+fn write_checkpoint_config(img_dir: &Path, config: &ClientConfig) {
     let config_path = img_dir.join(CONFIG_FILE);
-    let content = format!("{{\n   \"id\": \"{id}\",\n   \"dependencies\": \"{dependencies}\"\n}}",);
+    let content = object!{
+        CONFIG_KEY_ID => config.get_id(),
+        CONFIG_KEY_DEPS => config.get_dependencies(),
+        CONFIG_KEY_ADDR => config.get_address(),
+        CONFIG_KEY_PORT => config.get_port(),
+        CONFIG_KEY_LOG => config.get_log_file(),
+    }.dump();
 
     fs::write(&config_path, content)
         .unwrap_or_else(|_| panic!("Failed to write checkpoint config file to {:?}", config_path))
@@ -281,55 +281,66 @@ pub fn is_restore_action(action: &str) -> bool {
     matches!(action, ACTION_PRE_RESTORE | ACTION_POST_RESTORE | ACTION_NETWORK_UNLOCK | ACTION_POST_RESUME)
 }
 
-pub fn run_client(address: &str, port: u16, id: &str, deps: &str, action: &str, images_dir: &Path, enable_streaming: bool) {
-    let server_address = format!("{address}:{port}");
+fn control_timeout() -> io::Result<Duration> {
+    match env::var(ENV_TIMEOUT) {
+        Ok(value) => value.parse::<NonZeroU32>()
+            .map(|seconds| Duration::from_secs(u64::from(seconds.get())))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput,
+                format!("{ENV_TIMEOUT} must be a positive number of seconds"))),
+        Err(env::VarError::NotPresent) => Ok(Duration::from_secs(DEFAULT_TIMEOUT_SECS)),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidInput, e)),
+    }
+}
 
-    info!("Connecting to {server_address} using action {action}");
-    match TcpStream::connect(&server_address) {
-        Ok(mut tcp_stream) => {
-            info!("Connected to server at {server_address}");
+fn request_ack(server_address: &str, request: &str) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(server_address)?;
+    stream.write_all(request.as_bytes())?;
 
-            let cmd = object!{
-                id: id,
-                action: action,
-                dependencies: deps,
-            };
-
-            if let Err(e) = tcp_stream.write_all(cmd.dump().as_bytes()) {
-                error!("Failed to send ID: {e}");
-                return;
-            }
-
-            let mut buffer = [0; BUFFER_SIZE];
-            let response = match tcp_stream.read(&mut buffer) {
-                Ok(size) => str::from_utf8(&buffer[..size]).map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-
-            match response {
-                Ok(response_str) => {
-                    info!("Server responded with: {response_str}");
-                    if response_str != MESSAGE_ACK {
-                        exit(1);
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to receive response: {e}");
-                }
-            }
-
-            if enable_streaming {
-                streamer(&mut tcp_stream, images_dir).expect("Failed to start streamer");
-            }
-
-            if let Err(e) = tcp_stream.shutdown(Shutdown::Both) {
-                error!("Failed to shutdown TCP connection: {e}");
-            }
+    let mut response = [0; 128];
+    let mut used = 0;
+    loop {
+        let size = stream.read(&mut response[used..])?;
+        if size == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                "coordinator disconnected before acknowledging the request"));
         }
-        Err(e) => {
-            error!("Failed to connect to the server: {e}");
+        used += size;
+        let reply = &response[..used];
+        if reply == MESSAGE_ACK.as_bytes() {
+            return Ok(stream);
+        }
+        if !MESSAGE_ACK.as_bytes().starts_with(reply) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("Server responded with: {}", String::from_utf8_lossy(reply))));
         }
     }
+}
+
+pub fn run_client(address: &str, port: u16, id: &str, deps: &str, action: &str, images_dir: &Path, enable_streaming: bool) -> io::Result<()> {
+    let timeout = control_timeout()?;
+    let server_address = format!("{address}:{port}");
+    let request = object!{ id: id, action: action, dependencies: deps }.dump();
+    info!("Connecting to {server_address} using action {action}");
+
+    // Bound name resolution, connect, write and the entire reply together. On
+    // timeout the hook exits, closing any socket still owned by the worker.
+    let (sender, receiver) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _ = sender.send(request_ack(&server_address, &request));
+    });
+    let result = receiver.recv_timeout(timeout).map_err(|err| match err {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut,
+            format!("coordinator request timed out after {} seconds", timeout.as_secs())),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::other("coordinator request interrupted"),
+    })?;
+    // The streamer forks, so finish the control thread before starting it.
+    worker.join().map_err(|_| io::Error::other("coordinator request interrupted"))?;
+    let mut stream = result?;
+    info!("Server responded with: {MESSAGE_ACK}");
+    if enable_streaming {
+        streamer(&mut stream, images_dir)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -454,6 +465,12 @@ mod tests {
         assert_eq!(config.get_address(), "192.0.2.1");
         assert_eq!(config.get_port(), "4242");
         assert_eq!(config.get_log_file(), "global.log");
-        assert!(images_dir.join(CONFIG_FILE).is_file());
+        let restored = load_config_file_with(&images_dir, ACTION_PRE_RESTORE, &global_config_file,
+            || panic!("restore must use the saved configuration")).unwrap();
+        assert_eq!(restored.get_address(), config.get_address());
+        assert_eq!(restored.get_port(), config.get_port());
+        assert_eq!(restored.get_log_file(), config.get_log_file());
+        assert_eq!(restored.get_id(), config.get_id());
+        assert_eq!(restored.get_dependencies(), config.get_dependencies());
     }
 }

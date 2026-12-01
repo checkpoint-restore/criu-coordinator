@@ -26,6 +26,13 @@ mkdir -p /etc/criu/
 echo action-script="$(which criu-coordinator)" | sudo tee /etc/criu/default.conf
 ```
 
+A configured action hook and the `client` command exit with an error if the
+coordinator fails to acknowledge the request. Set `CRIU_COORDINATOR_TIMEOUT`
+to a positive number of seconds to override the default of 120 seconds. The
+deadline covers the connection and the initial reply, including time spent
+waiting for dependencies. Image capture and transfer can continue after that
+reply. Unconfigured processes skip coordination.
+
 License
 -------
 

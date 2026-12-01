@@ -43,6 +43,7 @@ fn spawn_client(step: Step, port: u16) -> Child {
 fn assert_step(child: Child, step: Step, scenario: &str) {
     let out = child.wait_with_output().expect("wait client");
     let combined = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.success(), step.expect == MESSAGE_ACK, "{scenario}: {combined}");
     assert!(
         combined.contains(step.expect),
         "Scenario '{scenario}': step {{id: {}, action: {}}} expected '{}' but output was:\n{}",
