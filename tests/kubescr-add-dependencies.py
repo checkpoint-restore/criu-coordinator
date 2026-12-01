@@ -9,11 +9,13 @@ def test_add_dependencies():
     s.connect((host, port))
     s.sendall(bytes('{'
         '"id": "kubescr", '
-        '"action": "add_dependencies", '
+        '"action": "add-dependencies", '
         '"dependencies": {"c1": ["c2", "c3"], "c2": ["c1", "c3"], "c3": ["c1", "c2"]}'
     '}', "utf-8"))
 
-    data = s.recv(1024)
+    with s.makefile("rb") as reply:
+        data = reply.read(len(b"ACK"))
+    assert data == b"ACK", data
     s.close()
     print('Received', repr(data))
 
