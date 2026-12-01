@@ -23,12 +23,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
-    str::from_utf8,
     sync::{Arc, Mutex, Condvar},
     thread, time::{Duration, Instant},
 };
 
-use json::JsonValue;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 use crate::pipeline::read_token;
@@ -40,6 +38,7 @@ use client_status::ClientStatus;
 use crate::{constants::*, server::client_status::Operation};
 
 const MAX_IMAGE_HEADER: u64 = 1024;
+const MAX_REQUEST_SIZE: u64 = 128 * 1024;
 const DEFAULT_IMAGES_DIR: &str = "/tmp/server-images";
 
 #[derive(Clone)]
@@ -58,7 +57,7 @@ struct ClientMessage {
     id: String,
     action: String,
     dependencies: Vec<String>,
-    dependency_map: JsonValue, // This will store the raw dependencies for kubescr
+    dependency_map: HashMap<String, Vec<String>>,
 }
 
 /// Start CRIU coordinator server
@@ -117,7 +116,7 @@ impl Server {
         info!("[>>] Receive client ID, action and dependencies");
 
         // Read the client message from the TCP stream.
-        let client_msg = match self.read_message(&tcp_stream) {
+        let client_msg = match self.read_message(&mut *tcp_stream.lock().unwrap()) {
             Some(msg) => msg,
             None => {
                 error!("[!!] Failed to read client message");
@@ -181,71 +180,51 @@ impl Server {
         self.close_client_connection(&client_msg, tcp_stream);
     }
 
-    fn read_message(&self, tcp_stream: &Arc<Mutex<TcpStream>>) -> Option<ClientMessage> {
-        let mut buffer = [0; 32768 * 4];
-        let message_data = match tcp_stream.lock().unwrap().read(&mut buffer) {
-            Ok(0) => {
-                error!("[!!] Client disconnected before sending data");
-                return None;
-            }
-            Ok(size) => match from_utf8(&buffer[..size]) {
-                Ok(text) => match json::parse(text) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        error!("[!!] Invalid JSON received: {e}");
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    error!("[!!] Invalid UTF-8 received: {e}");
-                    return None;
-                }
-            },
-            Err(e) => {
-                error!("[!!] Failed to read from client: {e}");
-                return None;
-            }
-        };
-
-        let client_id = message_data["id"].to_string();
-        let client_action = message_data["action"].to_string();
-        let dependencies_json = &message_data["dependencies"];
-
-        let mut dependencies: Vec<String> = Vec::new();
-        let mut dependency_map: JsonValue = JsonValue::new_object();
-
-        if client_id == "kubescr" && client_action == ACTION_ADD_DEPENDENCIES {
-            // For kubescr's add_dependencies, the "dependencies" field is a map
-            if dependencies_json.is_object() {
-                dependency_map = dependencies_json.clone();
-            } else {
-                error!("[{client_id}] [!!] Expected 'dependencies' to be an object for kubescr add_dependencies action");
-                return None;
-            }
-        } else {
-            // For other clients and actions, "dependencies" is a colon-separated string
-            let binding = dependencies_json.to_string();
-            if !binding.is_empty() {
-                dependencies = binding.split(':').map(str::to_string).collect();
-            } else {
-                // If empty, get from the stored container dependencies
-                dependencies = self
-                    .container_dependencies
-                    .lock()
-                    .unwrap()
-                    .get(&client_id)
-                    .cloned()
-                    .unwrap_or_default();
-            }
+    fn read_message(&self, stream: impl Read) -> Option<ClientMessage> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Dependencies {
+            Peers(String),
+            Containers(HashMap<String, Vec<String>>),
         }
 
-        let client_msg = ClientMessage {
-            id: client_id,
-            action: client_action,
-            dependencies,
-            dependency_map,
+        #[derive(Deserialize)]
+        struct Request {
+            id: String,
+            action: String,
+            dependencies: Option<Dependencies>,
+        }
+
+        // Requests are JSON objects without a delimiter. The client waits for
+        // our reply before writing anything else to this connection.
+        let reader = BufReader::new(stream.take(MAX_REQUEST_SIZE));
+        let request = match Request::deserialize(&mut serde_json::Deserializer::from_reader(reader)) {
+            Ok(request) => request,
+            Err(err) => {
+                error!("Failed to read coordination request: {err}");
+                return None;
+            }
         };
-        Some(client_msg)
+
+        let register = request.id == "kubescr" && request.action == ACTION_ADD_DEPENDENCIES;
+        let requested = request.dependencies.unwrap_or_else(|| Dependencies::Peers(String::new()));
+        let (dependencies, dependency_map) = match requested {
+            Dependencies::Containers(map) if register => (Vec::new(), map),
+            Dependencies::Peers(ids) if !register => {
+                let peers = if ids.is_empty() {
+                    self.container_dependencies.lock().unwrap().get(&request.id).cloned().unwrap_or_default()
+                } else {
+                    ids.split(':').map(str::to_owned).collect()
+                };
+                (peers, HashMap::new())
+            }
+            _ => {
+                error!("[{}] Invalid dependencies for {}", request.id, request.action);
+                return None;
+            }
+        };
+
+        Some(ClientMessage { id: request.id, action: request.action, dependencies, dependency_map })
     }
 
     /// Wait for all dependencies to reach a certain state.
@@ -356,11 +335,11 @@ impl Server {
     ) {
         let mut container_dependencies_lock = self.container_dependencies.lock().unwrap();
 
-        for (key, values) in msg.dependency_map.entries() {
+        for (key, values) in &msg.dependency_map {
             let mut dependencies_vector = Vec::new();
-            for dependency in values.members() {
+            for dependency in values {
                 if dependency != key {
-                    dependencies_vector.push(dependency.to_string());
+                    dependencies_vector.push(dependency.clone());
                 }
             }
 
@@ -656,7 +635,7 @@ impl Server {
 }
 
 #[cfg(test)]
-mod stream_tests {
+mod tests {
     use super::*;
     use std::{fs, net::Shutdown};
     use tempfile::TempDir;
@@ -691,6 +670,24 @@ mod stream_tests {
         stream.write_all(b"YN").unwrap();
         assert_reply(&mut stream, MESSAGE_ACK);
         (dir, server, stream, handler)
+    }
+
+    #[test]
+    fn read_split_requests_and_registered_dependencies() {
+        let server = Server::new("127.0.0.1", 0, 1);
+        let (_, registration) = connect(&server,
+            br#"{"id":"kubescr","action":"add-dependencies","dependencies":{"worker":["worker","peer"]}}"#);
+        registration.join().unwrap();
+
+        let first = &br#"{"id":"worker","action":"pre-"#[..];
+        let rest = &br#"dump","dependencies":""}"#[..];
+        let request = server.read_message(first.chain(rest)).unwrap();
+        assert_eq!(request.id, "worker");
+        assert_eq!(request.action, ACTION_PRE_DUMP);
+        assert_eq!(request.dependencies, ["peer"]);
+        assert!(server.read_message(first).is_none());
+        let implicit = server.read_message(&br#"{"id":"worker","action":"pre-dump"}"#[..]).unwrap();
+        assert_eq!(implicit.dependencies, request.dependencies);
     }
 
     #[test]
