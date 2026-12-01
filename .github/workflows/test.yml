@@ -28,4 +28,4 @@ jobs:
       run: make test
 
     - name: Run end-to-end tests
-      run: sudo -E make test-e2e
+      run: make test-e2e
