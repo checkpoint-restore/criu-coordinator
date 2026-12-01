@@ -219,6 +219,119 @@ fn discover_process_id() -> String {
     }
 }
 
+ /// Find containers dependencies by matching the discovered ID as a prefix of a key in the map
+fn find_dependencies_in_global_config(
+    deps_map: &HashMap<String, Vec<String>>,
+    id: &str,
+) -> Result<String, String> {
+    let deps = deps_map
+        .iter()
+        .find(|(key, _)| id.starts_with(*key))
+        .map(|(_, deps)| deps.join(":"))
+        .ok_or_else(|| {
+            format!("No dependency entry found for container ID matching '{id}'")
+        })?;
+    Ok(deps)
+}
+
+/// Find a container ID from the host PID by inspecting the process's cgroup.
+fn find_container_id_from_pid(pid: u32) -> Result<String, String> {
+    let cgroup_path = format!("/proc/{pid}/cgroup");
+    let cgroup_content = fs::read_to_string(&cgroup_path)
+        .map_err(|e| format!("Failed to read {cgroup_path}: {e}"))?;
+
+    let mut container_id: Option<String> = None;
+    for line in cgroup_content.lines() {
+        if line.len() < 64 {
+            continue;
+        }
+        for i in 0..=(line.len() - 64) {
+            let potential_id = &line[i..i + 64];
+            if potential_id.chars().all(|c| c.is_ascii_hexdigit()) {
+                let is_start = i == 0 || !line.chars().nth(i - 1).unwrap().is_ascii_hexdigit();
+                let is_end = (i + 64 == line.len())
+                    || !line.chars().nth(i + 64).unwrap().is_ascii_hexdigit();
+                if is_start && is_end {
+                    container_id = Some(potential_id.to_string());
+                }
+            }
+        }
+    }
+
+    container_id.ok_or_else(|| {
+        format!("Could not find container ID from cgroup file for PID {pid}")
+    })
+}
+
+/// Write per-checkpoint configuration file into the checkpoint images directory.
+fn write_checkpoint_config(img_dir: &Path, id: &str, dependencies: &str) {
+    let config_path = img_dir.join(CONFIG_FILE);
+    let content = format!("{{\n   \"id\": \"{id}\",\n   \"dependencies\": \"{dependencies}\"\n}}",);
+
+    fs::write(&config_path, content)
+        .unwrap_or_else(|_| panic!("Failed to write checkpoint config file to {:?}", config_path))
+}
+
+
+pub fn is_dump_action(action: &str) -> bool {
+    matches!(action, ACTION_PRE_DUMP | ACTION_NETWORK_LOCK | ACTION_POST_DUMP | ACTION_PRE_STREAM)
+}
+
+pub fn is_restore_action(action: &str) -> bool {
+    matches!(action, ACTION_PRE_RESTORE | ACTION_POST_RESTORE | ACTION_NETWORK_UNLOCK | ACTION_POST_RESUME)
+}
+
+pub fn run_client(address: &str, port: u16, id: &str, deps: &str, action: &str, images_dir: &Path, enable_streaming: bool) {
+    let server_address = format!("{address}:{port}");
+
+    info!("Connecting to {server_address} using action {action}");
+    match TcpStream::connect(&server_address) {
+        Ok(mut tcp_stream) => {
+            info!("Connected to server at {server_address}");
+
+            let cmd = object!{
+                id: id,
+                action: action,
+                dependencies: deps,
+            };
+
+            if let Err(e) = tcp_stream.write_all(cmd.dump().as_bytes()) {
+                error!("Failed to send ID: {e}");
+                return;
+            }
+
+            let mut buffer = [0; BUFFER_SIZE];
+            let response = match tcp_stream.read(&mut buffer) {
+                Ok(size) => str::from_utf8(&buffer[..size]).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+
+            match response {
+                Ok(response_str) => {
+                    info!("Server responded with: {response_str}");
+                    if response_str != MESSAGE_ACK {
+                        exit(1);
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to receive response: {e}");
+                }
+            }
+
+            if enable_streaming {
+                streamer(&mut tcp_stream, images_dir).expect("Failed to start streamer");
+            }
+
+            if let Err(e) = tcp_stream.shutdown(Shutdown::Both) {
+                error!("Failed to shutdown TCP connection: {e}");
+            }
+        }
+        Err(e) => {
+            error!("Failed to connect to the server: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,118 +455,5 @@ mod tests {
         assert_eq!(config.get_port(), "4242");
         assert_eq!(config.get_log_file(), "global.log");
         assert!(images_dir.join(CONFIG_FILE).is_file());
-    }
-}
-
- /// Find containers dependencies by matching the discovered ID as a prefix of a key in the map
-fn find_dependencies_in_global_config(
-    deps_map: &HashMap<String, Vec<String>>,
-    id: &str,
-) -> Result<String, String> {
-    let deps = deps_map
-        .iter()
-        .find(|(key, _)| id.starts_with(*key))
-        .map(|(_, deps)| deps.join(":"))
-        .ok_or_else(|| {
-            format!("No dependency entry found for container ID matching '{id}'")
-        })?;
-    Ok(deps)
-}
-
-/// Find a container ID from the host PID by inspecting the process's cgroup.
-fn find_container_id_from_pid(pid: u32) -> Result<String, String> {
-    let cgroup_path = format!("/proc/{pid}/cgroup");
-    let cgroup_content = fs::read_to_string(&cgroup_path)
-        .map_err(|e| format!("Failed to read {cgroup_path}: {e}"))?;
-
-    let mut container_id: Option<String> = None;
-    for line in cgroup_content.lines() {
-        if line.len() < 64 {
-            continue;
-        }
-        for i in 0..=(line.len() - 64) {
-            let potential_id = &line[i..i + 64];
-            if potential_id.chars().all(|c| c.is_ascii_hexdigit()) {
-                let is_start = i == 0 || !line.chars().nth(i - 1).unwrap().is_ascii_hexdigit();
-                let is_end = (i + 64 == line.len())
-                    || !line.chars().nth(i + 64).unwrap().is_ascii_hexdigit();
-                if is_start && is_end {
-                    container_id = Some(potential_id.to_string());
-                }
-            }
-        }
-    }
-
-    container_id.ok_or_else(|| {
-        format!("Could not find container ID from cgroup file for PID {pid}")
-    })
-}
-
-/// Write per-checkpoint configuration file into the checkpoint images directory.
-fn write_checkpoint_config(img_dir: &Path, id: &str, dependencies: &str) {
-    let config_path = img_dir.join(CONFIG_FILE);
-    let content = format!("{{\n   \"id\": \"{id}\",\n   \"dependencies\": \"{dependencies}\"\n}}",);
-
-    fs::write(&config_path, content)
-        .unwrap_or_else(|_| panic!("Failed to write checkpoint config file to {:?}", config_path))
-}
-
-
-pub fn is_dump_action(action: &str) -> bool {
-    matches!(action, ACTION_PRE_DUMP | ACTION_NETWORK_LOCK | ACTION_POST_DUMP | ACTION_PRE_STREAM)
-}
-
-pub fn is_restore_action(action: &str) -> bool {
-    matches!(action, ACTION_PRE_RESTORE | ACTION_POST_RESTORE | ACTION_NETWORK_UNLOCK | ACTION_POST_RESUME)
-}
-
-pub fn run_client(address: &str, port: u16, id: &str, deps: &str, action: &str, images_dir: &Path, enable_streaming: bool) {
-    let server_address = format!("{address}:{port}");
-
-    info!("Connecting to {server_address} using action {action}");
-    match TcpStream::connect(&server_address) {
-        Ok(mut tcp_stream) => {
-            info!("Connected to server at {server_address}");
-
-            let cmd = object!{
-                id: id,
-                action: action,
-                dependencies: deps,
-            };
-
-            if let Err(e) = tcp_stream.write_all(cmd.dump().as_bytes()) {
-                error!("Failed to send ID: {e}");
-                return;
-            }
-
-            let mut buffer = [0; BUFFER_SIZE];
-            let response = match tcp_stream.read(&mut buffer) {
-                Ok(size) => str::from_utf8(&buffer[..size]).map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-
-            match response {
-                Ok(response_str) => {
-                    info!("Server responded with: {response_str}");
-                    if response_str != MESSAGE_ACK {
-                        exit(1);
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to receive response: {e}");
-                }
-            }
-
-            if enable_streaming {
-                streamer(&mut tcp_stream, images_dir).expect("Failed to start streamer");
-            }
-
-            if let Err(e) = tcp_stream.shutdown(Shutdown::Both) {
-                error!("Failed to shutdown TCP connection: {e}");
-            }
-        }
-        Err(e) => {
-            error!("Failed to connect to the server: {e}");
-        }
     }
 }
