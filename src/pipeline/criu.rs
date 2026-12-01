@@ -27,7 +27,7 @@ use std::{
     fs,
     io::{Result, IoSliceMut},
     path::Path,
-    os::fd::{RawFd, AsRawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     process::exit,
     os::unix::net::{UnixListener, UnixStream},
 };
@@ -64,11 +64,13 @@ pub struct StreamConnection {
     socket: UnixStream,
 }
 
-impl StreamConnection {
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.socket.as_raw_fd()
+impl AsFd for StreamConnection {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.socket.as_fd()
     }
+}
 
+impl StreamConnection {
     pub(crate) fn read_next_file_request(&mut self) -> Result<Option<String>> {
         Ok(pb_read_next(&mut self.socket)?.map(|(req, _): (ImgStreamerRequestEntry, _)| req.filename))
     }
@@ -90,7 +92,7 @@ pub fn recv_fd(socket: &mut UnixStream) -> Result<RawFd> {
         MsgFlags::empty()
     )?;
 
-    Ok(match msg.cmsgs().next() {
+    Ok(match msg.cmsgs()?.next() {
         Some(ControlMessageOwned::ScmRights(fds)) if fds.len() == 1 => fds[0],
         _ => {
             error!("No fd received");

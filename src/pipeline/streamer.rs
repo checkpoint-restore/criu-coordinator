@@ -26,7 +26,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     io::Error,
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd},
     path::Path,
     process::exit,
     net::TcpStream,
@@ -141,7 +141,6 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
     info!("Initialize monitor for CRIU images");
     let mut monitor = Monitor::new()?;
     monitor.add(
-        criu_connection.as_raw_fd(),
         MonitorType::Criu(criu_connection),
         EpollFlags::EPOLLIN
     )?;
@@ -165,14 +164,13 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
                 match criu_connection.read_next_file_request()? {
                     Some(filename) => {
 
-                        let file_fd = openat(images_dir.as_raw_fd(), filename.as_bytes(), OFlag::O_RDWR | OFlag::O_CREAT, Mode::S_IRUSR | Mode::S_IWUSR)?;
-                        let output_file = fs::File::new(file_fd)?;
+                        let file_fd = openat(&images_dir, filename.as_bytes(), OFlag::O_RDWR | OFlag::O_CREAT, Mode::S_IRUSR | Mode::S_IWUSR)?;
+                        let output_file = File::from(file_fd);
                         info!("Request: {filename}");
 
                         let pipe = criu_connection.recv_pipe()?;
                         let image_file = ImageFile::new(filename, pipe, output_file);
                         monitor.add(
-                            image_file.pipe.as_raw_fd(),
                             MonitorType::ImageFile(image_file),
                             EpollFlags::EPOLLIN
                         )?;
@@ -215,13 +213,13 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
         send_message(tcp_stream, &img_metadata.dump());
 
         // Go to the beginning of the file.
-        lseek(img_file.as_raw_fd(), 0, Whence::SeekSet)?;
+        lseek(img_file, 0, Whence::SeekSet)?;
 
         // Send file content
         let mut offset = 0;
         let mut to_write = image_size[img_name] as usize;
         while to_write > 0 {
-            let bytes_sent = sendfile(tcp_stream.as_raw_fd(), img_file.as_raw_fd(), Some(&mut offset), to_write)?;
+            let bytes_sent = sendfile(tcp_stream.as_fd(), img_file, Some(&mut offset), to_write)?;
             info!("bytes_sent: {bytes_sent}");
             to_write -= bytes_sent;
         }

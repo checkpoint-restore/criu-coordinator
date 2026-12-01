@@ -20,7 +20,7 @@
  //! This module is responsible for I/O monitoring of the stream file descriptors.
 
 use std::{
-    os::fd::RawFd,
+    os::fd::{AsFd, BorrowedFd},
     io::Result,
     convert::TryFrom,
     rc::Rc,
@@ -28,8 +28,8 @@ use std::{
 };
 use slab::Slab;
 use nix::{
-    sys::epoll::{epoll_create, epoll_ctl, EpollOp, EpollEvent, EpollFlags, epoll_wait},
-    unistd::close, errno::Errno,
+    sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
+    errno::Errno,
 };
 use crate::pipeline::protobuf::MB;
 use super::{criu::StreamConnection, unix_pipe::{UnixFile, UnixPipe}};
@@ -64,29 +64,38 @@ pub enum MonitorType {
     ImageFile(ImageFile),
 }
 
+impl AsFd for MonitorType {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Criu(connection) => connection.as_fd(),
+            Self::ImageFile(image) => image.pipe.as_fd(),
+        }
+    }
+}
+
 /// Monitor is responsible for monitoring multiple file descriptors
 /// to see if I/O is possible on any of them.
 pub struct Monitor<T> {
-    epoll_fd: RawFd,
-    slab: Slab<(RawFd, T)>,
+    epoll: Epoll,
+    slab: Slab<T>,
     pending_events: Vec<EpollEvent>,
 }
 
-impl<T> Monitor<T> {
+impl<T: AsFd> Monitor<T> {
     pub fn new() -> Result<Self> {
-        let epoll_fd = epoll_create()?;
+        let epoll = Epoll::new(EpollCreateFlags::empty())?;
         let slab = Slab::new();
         let pending_events = Vec::new();
 
-        Ok(Self { epoll_fd, slab, pending_events })
+        Ok(Self { epoll, slab, pending_events })
     }
 
-    pub fn add(&mut self, fd: RawFd, obj: T, flags: EpollFlags) -> Result<usize> {
+    pub fn add(&mut self, obj: T, flags: EpollFlags) -> Result<usize> {
         let entry = self.slab.vacant_entry();
         let key = entry.key();
-        let mut event = EpollEvent::new(flags, u64::try_from(key).unwrap());
-        epoll_ctl(self.epoll_fd, EpollOp::EpollCtlAdd, fd, &mut event)?;
-        entry.insert((fd, obj));
+        let event = EpollEvent::new(flags, u64::try_from(key).unwrap());
+        self.epoll.add(&obj, event)?;
+        entry.insert(obj);
         Ok(key)
     }
 
@@ -98,8 +107,12 @@ impl<T> Monitor<T> {
         if self.pending_events.is_empty() {
             self.pending_events.resize(capacity, EpollEvent::empty());
 
-            let timeout = -1;
-            let num_ready_fds = epoll_wait_no_intr(self.epoll_fd, &mut self.pending_events, timeout)?;
+            let num_ready_fds = loop {
+                match self.epoll.wait(&mut self.pending_events, EpollTimeout::NONE) {
+                    Err(Errno::EINTR) => continue,
+                    result => break result?,
+                }
+            };
 
             assert!(num_ready_fds > 0);
 
@@ -108,30 +121,11 @@ impl<T> Monitor<T> {
 
         let event = self.pending_events.pop().unwrap();
         let key = event.data() as usize;
-        let (_fd, obj) = &mut self.slab[key];
-        Ok(Some((key, obj)))
+        Ok(Some((key, &mut self.slab[key])))
     }
 
     pub fn remove(&mut self, key: usize) -> Result<T> {
-        let (fd, obj) = self.slab.remove(key);
-        epoll_ctl(self.epoll_fd, EpollOp::EpollCtlDel, fd, None)?;
-        Ok(obj)
-    }
-}
-
-impl<T> Drop for Monitor<T> {
-    fn drop(&mut self) {
-        close(self.epoll_fd).expect("Failed to close epoll");
-    }
-}
-
-pub fn epoll_wait_no_intr(epoll_fd: RawFd, events: &mut [EpollEvent], timeout_ms: isize)
-    -> nix::Result<usize>
-{
-    loop {
-        match epoll_wait(epoll_fd, events, timeout_ms) {
-            Err(Errno::EINTR) => continue,
-            other => return other,
-        }
+        self.epoll.delete(&self.slab[key])?;
+        Ok(self.slab.remove(key))
     }
 }
