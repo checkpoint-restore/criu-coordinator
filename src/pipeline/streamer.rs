@@ -24,7 +24,7 @@ use json::object;
 use log::*;
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     io::Error,
     os::fd::{AsFd, AsRawFd},
     path::Path,
@@ -32,10 +32,11 @@ use std::{
     net::TcpStream,
     collections::HashMap,
     rc::Rc,
+    time::Duration,
+    convert::TryFrom,
 };
 use nix::{
     sys::{epoll::EpollFlags, stat::Mode, sendfile::sendfile},
-    unistd::{lseek, Whence},
     fcntl::{openat, OFlag}
 };
 
@@ -45,7 +46,8 @@ use super::{
 };
 use crate::pipeline::unix_pipe::UnixPipe;
 
-const BUFFER_SIZE: usize = 32768 * 4;
+use crate::constants::{MESSAGE_ACK, MESSAGE_IMG_ACK, MESSAGE_SYN};
+use super::read_token;
 
 /// Fork into a new process
 fn fork_process() -> io::Result<()> {
@@ -82,7 +84,7 @@ fn change_working_dir() -> io::Result<()> {
 
 /// Close standard file descriptors
 fn close_std_file_descriptors() -> io::Result<()> {
-    let dev_null = fs::File::open(Path::new("/dev/null")).unwrap();
+    let dev_null = fs::OpenOptions::new().read(true).write(true).open("/dev/null")?;
     let dev_null_fd = dev_null.as_raw_fd();
     if unsafe { libc::dup2(dev_null_fd, libc::STDIN_FILENO) } == -1 {
         error!("Error reopening stdin: {}", Error::last_os_error());
@@ -99,42 +101,8 @@ fn close_std_file_descriptors() -> io::Result<()> {
     Ok(())
 }
 
-fn send_message(tcp_stream: &mut TcpStream, message: &str) {
-    info!("Sending message: {message}");
-    if let Err(e) = tcp_stream.write_all(message.as_bytes()) {
-        error!("Failed to send message: {e}");
-    }
-}
-
-fn receive_response(tcp_stream: &mut TcpStream, expected_message: &str) {
-    let mut buffer = [0; BUFFER_SIZE];
-    let response = match tcp_stream.read(&mut buffer) {
-        Ok(size) => {
-            std::str::from_utf8(&buffer[..size]).map_err(|e| e.to_string())
-        },
-        Err(e) => Err(e.to_string()),
-    };
-
-    match response {
-        Ok(response_str) => {
-            info!("Server responded with: {response_str}");
-            if response_str != expected_message {
-                exit(1);
-            }
-        }
-        Err(e) => {
-            error!("Failed to receive response: {e}");
-        }
-    }
-}
-
-/// Create a Unix socket that accepts a connection with CRIU
-/// and run a streamer loop to receive and serialize CRIU images.
-fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()> {
-    info!("Starting streamer at {}", images_dir.to_str().unwrap());
-    fs::create_dir_all(images_dir)?;
-    // Create Unix socket to communicate with CRIU
-    let stream_listener = StreamListener::bind_for_checkpoint(images_dir)?;
+/// Receive CRIU images locally and transfer them to the coordinator.
+fn run_streamer(tcp_stream: &mut TcpStream, stream_listener: StreamListener, images_dir: File) -> io::Result<()> {
     // Accept connection with CRIU.
     let criu_connection = stream_listener.accept()?;
 
@@ -145,17 +113,7 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
         EpollFlags::EPOLLIN
     )?;
 
-    // If the path to images directory is symlink to a folder,
-    // it is likely to be a path to a file descriptor open by
-    // CRIU under /proc. However, this file descriptor is
-    // available only while the CRIU process is running.
-    // To be able to send the checkpoint images to the coordinator
-    // server after CRIU exist, we open a new file descriptor that
-    // will persist.
-    let images_dir = fs::File::open(images_dir)?;
-
     let mut saved_images: HashMap<Rc<str>, File> = HashMap::new();
-    let mut image_size: HashMap<Rc<str>, i32> = HashMap::new();
 
     let epoll_capacity = 8;
     while let Some((monitor_key, monitor_obj)) = monitor.poll(epoll_capacity)? {
@@ -164,7 +122,7 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
                 match criu_connection.read_next_file_request()? {
                     Some(filename) => {
 
-                        let file_fd = openat(&images_dir, filename.as_bytes(), OFlag::O_RDWR | OFlag::O_CREAT, Mode::S_IRUSR | Mode::S_IWUSR)?;
+                        let file_fd = openat(&images_dir, filename.as_bytes(), OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_TRUNC, Mode::S_IRUSR | Mode::S_IWUSR)?;
                         let output_file = File::from(file_fd);
                         info!("Request: {filename}");
 
@@ -182,13 +140,7 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
             },
             MonitorType::ImageFile(img_file) => {
                 info!("Receiving: {}", img_file.filename);
-                let (eof, file_size) = img_file.pipe.drain_img_file(&img_file.output_file)?;
-
-                let image_size_entry = image_size.entry(Rc::clone(&img_file.filename)).or_insert_with(|| 0);
-                *image_size_entry += file_size;
-
-                if !eof {
-                    info!("Saved: {} with size {}", img_file.filename, image_size_entry);
+                if img_file.pipe.drain_img_file(&img_file.output_file)? {
                     let output_file = img_file.output_file.try_clone()?;
                     saved_images.insert(Rc::clone(&img_file.filename), output_file);
                     monitor.remove(monitor_key)?;
@@ -198,52 +150,44 @@ fn run_streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()>
     }
 
     info!("Local checkpoint complete");
-    send_message(tcp_stream, "SYN");
+    tcp_stream.write_all(MESSAGE_SYN.as_bytes())?;
+    read_token(tcp_stream, MESSAGE_ACK)?;
 
-    // FIXME: Receive ACK message
-    receive_response(tcp_stream, "ACK");
-
-    // FIXME: Transfer local checkpoint to server
     for (img_name, img_file) in saved_images.iter() {
-        let img_metadata = object!{
-            img_name: img_name.to_string(),
-            img_size: image_size[img_name],
-        };
+        let size = img_file.metadata()?.len();
+        let header = object!{ img_name: img_name.to_string(), img_size: size };
+        tcp_stream.write_all(header.dump().as_bytes())?;
 
-        send_message(tcp_stream, &img_metadata.dump());
-
-        // Go to the beginning of the file.
-        lseek(img_file, 0, Whence::SeekSet)?;
-
-        // Send file content
         let mut offset = 0;
-        let mut to_write = image_size[img_name] as usize;
-        while to_write > 0 {
-            let bytes_sent = sendfile(tcp_stream.as_fd(), img_file, Some(&mut offset), to_write)?;
-            info!("bytes_sent: {bytes_sent}");
-            to_write -= bytes_sent;
+        while (offset as u64) < size {
+            let remaining = usize::try_from(size - offset as u64).unwrap_or(usize::MAX);
+            let sent = sendfile(tcp_stream.as_fd(), img_file, Some(&mut offset), remaining)?;
+            if sent == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                    format!("{img_name} ended before its advertised size")));
+            }
         }
-
-        // Wait to receive ACK
-        receive_response(tcp_stream, "IMG_ACK");
+        read_token(tcp_stream, MESSAGE_IMG_ACK)?;
     }
-
-    // Send SYN message
-    send_message(tcp_stream, "SYN");
-
-    // FIXME: Receive ACK message
-
+    tcp_stream.write_all(MESSAGE_SYN.as_bytes())?;
     info!("Checkpoint transfer complete");
 
     Ok(())
 }
 
-pub fn streamer(tcp_stream: &mut TcpStream, images_dir: &Path) -> io::Result<()> {
+pub fn streamer(tcp_stream: &mut TcpStream, images_dir: &Path, timeout: Duration) -> io::Result<()> {
+    fs::create_dir_all(images_dir)?;
+    let listener = StreamListener::bind_for_checkpoint(images_dir)?;
+    // CRIU can refer to the directory through its own /proc fd. Keep an
+    // open descriptor so capture can finish after CRIU exits.
+    let directory = File::open(images_dir)?;
+    tcp_stream.set_read_timeout(Some(timeout))?;
+    tcp_stream.set_write_timeout(Some(timeout))?;
     info!("Detaching from main thread");
     fork_process()?;
     detach_terminal()?;
     change_working_dir()?;
     close_std_file_descriptors()?;
 
-    run_streamer(tcp_stream, images_dir)
+    run_streamer(tcp_stream, listener, directory)
 }

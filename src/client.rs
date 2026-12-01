@@ -338,7 +338,7 @@ pub fn run_client(address: &str, port: u16, id: &str, deps: &str, action: &str, 
     let mut stream = result?;
     info!("Server responded with: {MESSAGE_ACK}");
     if enable_streaming {
-        streamer(&mut stream, images_dir)?;
+        streamer(&mut stream, images_dir, timeout)?;
     }
     Ok(())
 }

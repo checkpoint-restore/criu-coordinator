@@ -48,7 +48,8 @@ pub trait UnixPipe: Sized {
     fn splice_all(&mut self, dst: &File, len: usize) -> Result<()>;
     #[allow(dead_code)]
     fn vmsplice_all(&mut self, data: &[u8]) -> Result<()>;
-    fn drain_img_file(&mut self, output_file: &File) -> Result<(bool, i32)>;
+    /// Drain available bytes and return true when the pipe reaches EOF.
+    fn drain_img_file(&mut self, output_file: &File) -> Result<bool>;
 }
 
 impl UnixPipe for UnixFile {
@@ -113,14 +114,13 @@ impl UnixPipe for UnixFile {
         Ok(())
     }
 
-    fn drain_img_file(&mut self, output_file: &File) -> Result<(bool, i32)> {
+    fn drain_img_file(&mut self, output_file: &File) -> Result<bool> {
         let readable_len = self.fionread()?;
-        let is_eof = readable_len == 0;
 
         if readable_len > 0 {
             self.splice_all(output_file, readable_len as usize)?;
         }
 
-        Ok((!is_eof, readable_len))
+        Ok(readable_len == 0)
     }
 }

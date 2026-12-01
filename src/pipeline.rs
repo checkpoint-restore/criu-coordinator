@@ -23,3 +23,15 @@ pub mod streamer;
 pub mod monitor;
 pub mod criu;
 pub mod ord_by;
+
+use std::io::{self, Read};
+
+pub(crate) fn read_token(reader: &mut impl Read, expected: &str) -> io::Result<()> {
+    let mut reply = vec![0; expected.len()];
+    reader.read_exact(&mut reply)?;
+    if reply != expected.as_bytes() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("expected {expected}, received {}", String::from_utf8_lossy(&reply))));
+    }
+    Ok(())
+}

@@ -27,7 +27,8 @@ pub enum Operation {
 pub struct ClientStatus {
     connected: bool,
     ready: bool,
-    local_checkpoint: bool,
+    stream_ready: bool,
+    post_dump_received: bool,
     network_locked: bool,
     network_unlocked: bool,
     operation: Operation,
@@ -38,7 +39,8 @@ impl ClientStatus {
         Self {
             connected: true,
             ready: false,
-            local_checkpoint: false,
+            stream_ready: false,
+            post_dump_received: false,
             network_locked: false,
             network_unlocked: false,
             operation,
@@ -57,12 +59,16 @@ impl ClientStatus {
         self.ready = value;
     }
 
-    pub fn set_local_checkpoint(&mut self) {
-        self.local_checkpoint = true;
+    pub fn set_stream_ready(&mut self) {
+        self.stream_ready = true;
+    }
+
+    pub fn record_post_dump(&mut self) -> bool {
+        !std::mem::replace(&mut self.post_dump_received, true)
     }
 
     pub fn has_local_checkpoint(&self) -> bool {
-        self.local_checkpoint
+        self.stream_ready || self.post_dump_received
     }
 
     pub fn is_network_locked(&self) -> bool {

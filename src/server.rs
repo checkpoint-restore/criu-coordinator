@@ -19,8 +19,8 @@
 
 use std::{
     collections::HashMap,
-    fs::{create_dir_all, File},
-    io::{Read, Write},
+    fs::create_dir_all,
+    io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     str::from_utf8,
@@ -29,6 +29,9 @@ use std::{
 };
 
 use json::JsonValue;
+use serde::Deserialize;
+use tempfile::NamedTempFile;
+use crate::pipeline::read_token;
 use log::*;
 
 mod client_status;
@@ -36,7 +39,7 @@ use client_status::ClientStatus;
 
 use crate::{constants::*, server::client_status::Operation};
 
-const BUFFER_SIZE: usize = 32768 * 4;
+const MAX_IMAGE_HEADER: u64 = 1024;
 const DEFAULT_IMAGES_DIR: &str = "/tmp/server-images";
 
 #[derive(Clone)]
@@ -167,14 +170,8 @@ impl Server {
                 }
                 self.send_response(&client_msg.id, response_message, &tcp_stream);
                 if client_msg.action == ACTION_PRE_STREAM && response_message == MESSAGE_ACK {
-                    if !self.wait_for_syn_response(&client_msg, &tcp_stream) {
-                        return;
-                    } else {
-                         if let Some(x) = self.clients.lock().unwrap().get_mut(&client_msg.id) {
-                            x.set_local_checkpoint();
-                        }
-                        self.notifier.notify_all();
-                        self.handle_pre_stream(&client_msg, &tcp_stream);
+                    if let Err(err) = self.handle_pre_stream(&client_msg, &mut tcp_stream.lock().unwrap()) {
+                        error!("[{}] Image transfer failed: {}", client_msg.id, err);
                     }
                 }
             }
@@ -440,10 +437,8 @@ impl Server {
         {
             let mut clients_lock = self.clients.lock().unwrap();
             if let Some(status) = clients_lock.get_mut(&msg.id) {
-                if status.has_local_checkpoint() {
+                if !status.record_post_dump() {
                     response_message = MESSAGE_CHECKPOINT_EXISTS;
-                } else {
-                    status.set_local_checkpoint();
                 }
             } else {
                 error!(
@@ -514,94 +509,48 @@ impl Server {
         self.close_client_connection(msg, tcp_stream.clone());
     }
 
-    /// Handle pre-stream action (checkpoint creation and image transfer)
-    fn handle_pre_stream(&self, msg: &ClientMessage, tcp_stream: &Arc<Mutex<TcpStream>>) {
-        create_dir_all(&self.images_directory).unwrap();
-
-        // FIXME: Receive image files
-        loop {
-            // Receive image name and size.
-            let mut buffer = [0; 1024];
-            let data_size = tcp_stream.lock().unwrap().read(&mut buffer).unwrap();
-
-            let message_data = match from_utf8(&buffer[..data_size]) {
-                Ok(data) => data.to_string(),
-                Err(err) => {
-                    error!("[{}] [!!] Failed to parse message data: {}", msg.id, err);
-                    break;
-                }
-            };
-
-            if message_data == MESSAGE_SYN {
-                break;
-            }
-
-            let message_data = json::parse(message_data.as_str()).unwrap();
-
-            if !message_data.has_key("img_name") || !message_data.has_key("img_size") {
-                break;
-            }
-
-            let img_name = message_data["img_name"].to_string();
-            let img_size: usize = message_data["img_size"]
-                .to_string()
-                .trim()
-                .parse()
-                .expect("Image size is not u32");
-
-            let output_file_path = Path::new(&self.images_directory).join(img_name.clone());
-            let mut output_file = File::create(output_file_path.clone()).unwrap();
-
-            info!(
-                "[{}] [==] Receiving {} with size {} to {:?}",
-                msg.id,
-                img_name,
-                img_size,
-                output_file_path.to_str()
-            );
-
-            let response_message: &str = MESSAGE_IMG_ACK;
-
-            let mut buffer = [0u8; 1024];
-            let mut bytes_read = 0;
-
-            while bytes_read < img_size {
-                let bytes_to_read = std::cmp::min(buffer.len(), img_size - bytes_read);
-                let n = tcp_stream
-                    .lock()
-                    .unwrap()
-                    .read(&mut buffer[..bytes_to_read])
-                    .unwrap();
-                if n == 0 {
-                    break;
-                }
-                output_file.write_all(&buffer[..n]).unwrap();
-                bytes_read += n;
-            }
-
-            self.send_response(&msg.id, response_message, tcp_stream);
+    fn handle_pre_stream(&self, msg: &ClientMessage, stream: &mut TcpStream) -> io::Result<()> {
+        #[derive(Deserialize)]
+        struct ImageHeader {
+            img_name: String,
+            img_size: serde_json::Value,
         }
 
-        // FIXME: 7. Wait to receive the image files from all dependencies.
-        // FIXME: 8. Send ACK to confirm that the image files from all checkpoints have been received.
-    }
+        read_token(stream, MESSAGE_SYN)?;
+        if let Some(client) = self.clients.lock().unwrap().get_mut(&msg.id) {
+            client.set_stream_ready();
+        }
+        self.notifier.notify_all();
+        let directory = Path::new(&self.images_directory);
+        create_dir_all(directory)?;
+        stream.write_all(MESSAGE_ACK.as_bytes())?;
 
-    fn wait_for_syn_response(&self, msg: &ClientMessage, stream: &Arc<Mutex<TcpStream>>) -> bool {
-        let mut buffer = [0; BUFFER_SIZE];
-        let response = match stream.lock().unwrap().read(&mut buffer) {
-            Ok(size) => std::str::from_utf8(&buffer[..size]).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-
-        match response {
-            Ok(response_str) => {
-                info!("[{}] [==] Client responded with: {}", msg.id, response_str);
-                response_str == MESSAGE_SYN
+        // The sender puts the binary payload immediately after the JSON object.
+        // Keep any bytes read ahead by the JSON parser for the payload.
+        let mut reader = BufReader::new(stream);
+        loop {
+            if reader.fill_buf()?.first() == Some(&MESSAGE_SYN.as_bytes()[0]) {
+                return read_token(&mut reader, MESSAGE_SYN);
             }
-            Err(e) => {
-                error!("[{}] [!!] Failed to receive response: {}", msg.id, e);
-                false
+            let header = ImageHeader::deserialize(&mut serde_json::Deserializer::from_reader(
+                (&mut reader).take(MAX_IMAGE_HEADER),
+            ))?;
+            let name = Path::new(&header.img_name);
+            if name.file_name() != Some(name.as_os_str()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "expected an image filename"));
             }
+            let size = header.img_size.as_u64()
+                .or_else(|| header.img_size.as_str()?.trim().parse().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image size"))?;
+            info!("[{}] Receiving {} ({} bytes)", msg.id, header.img_name, size);
+            let mut output = NamedTempFile::new_in(directory)?;
+            let received = io::copy(&mut (&mut reader).take(size), &mut output)?;
+            if received != size {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                    format!("{}: received {received} of {size} bytes", header.img_name)));
+            }
+            output.persist(directory.join(name))?;
+            reader.get_mut().write_all(MESSAGE_IMG_ACK.as_bytes())?;
         }
     }
 
@@ -664,11 +613,9 @@ impl Server {
     fn close_client_connection(&self, msg: &ClientMessage, tcp_stream: Arc<Mutex<TcpStream>>) {
         if let Some(x) = self.clients.lock().unwrap().get_mut(&msg.id) {
             if x.is_connected() {
-                tcp_stream
-                    .lock()
-                    .unwrap()
-                    .shutdown(std::net::Shutdown::Both)
-                    .expect("Failed to shutdown TCP connection");
+                if let Err(err) = tcp_stream.lock().unwrap().shutdown(std::net::Shutdown::Both) {
+                    warn!("[{}] Failed to shut down connection: {err}", msg.id);
+                }
                 info!("[{}] [==] Client disconnected", msg.id);
             }
         }
@@ -705,5 +652,78 @@ impl Server {
         }
         drop(clients);
         self.notifier.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::{fs, net::Shutdown};
+    use tempfile::TempDir;
+
+    fn connect(server: &Server, request: &[u8]) -> (TcpStream, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let server = server.clone();
+        let handler = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            server.handle_client(Arc::new(Mutex::new(stream)));
+        });
+        client.write_all(request).unwrap();
+        assert_reply(&mut client, MESSAGE_ACK);
+        (client, handler)
+    }
+
+    fn assert_reply(stream: &mut TcpStream, expected: &str) {
+        let mut reply = vec![0; expected.len()];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, expected.as_bytes());
+    }
+
+    fn stream_session() -> (TempDir, Server, TcpStream, thread::JoinHandle<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = Server::new("127.0.0.1", 0, 1);
+        server.images_directory = dir.path().to_str().unwrap().to_owned();
+        let (mut stream, handler) = connect(&server,
+            br#"{"id":"worker","action":"pre-stream","dependencies":""}"#);
+        stream.write_all(b"S").unwrap();
+        stream.write_all(b"YN").unwrap();
+        assert_reply(&mut stream, MESSAGE_ACK);
+        (dir, server, stream, handler)
+    }
+
+    #[test]
+    fn receive_images_and_post_dump_after_stream_ready() {
+        let (dir, server, mut stream, handler) = stream_session();
+        let (_, post_dump) = connect(&server,
+            br#"{"id":"worker","action":"post-dump","dependencies":""}"#);
+        post_dump.join().unwrap();
+
+        stream.write_all(br#"{"img_name":"pages}"#).unwrap();
+        stream.write_all(b".img\",\"img_size\":4}\0\xff{}").unwrap();
+        assert_reply(&mut stream, MESSAGE_IMG_ACK);
+        assert_eq!(fs::read(dir.path().join("pages}.img")).unwrap(), b"\0\xff{}");
+
+        stream.write_all(br#"{"img_name":"empty.img","img_size":"0"}"#).unwrap();
+        assert_reply(&mut stream, MESSAGE_IMG_ACK);
+        assert_eq!(fs::metadata(dir.path().join("empty.img")).unwrap().len(), 0);
+        stream.write_all(MESSAGE_SYN.as_bytes()).unwrap();
+        handler.join().unwrap();
+    }
+
+    #[test]
+    fn truncated_image_preserves_the_previous_file() {
+        let (dir, _, mut stream, handler) = stream_session();
+        let image = dir.path().join("pages.img");
+        fs::write(&image, b"previous").unwrap();
+        stream.write_all(br#"{"img_name":"pages.img","img_size":8}short"#).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        assert!(reply.is_empty());
+        handler.join().unwrap();
+        assert_eq!(fs::read(image).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
