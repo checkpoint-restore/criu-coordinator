@@ -14,7 +14,7 @@ clap_complete = "4.1.5"
 log = { version = "0.4", features = ["std"] }
 json = "*"
 libc = "0.2"
-nix = { version = "0.31.3", features = ["event", "feature", "ioctl", "socket", "zerocopy"] }
+nix = { version = "0.32.0", features = ["event", "feature", "ioctl", "socket", "zerocopy"] }
 slab = "0.4.8"
 lazy_static = "1.4.0"
 serde = { version = "1.0.159", features = ["derive"] }
